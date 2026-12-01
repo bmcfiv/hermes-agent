@@ -387,10 +387,30 @@ def _add_api_key_credential(args, provider: str, pool) -> PooledCredential:
     return entry
 
 
+def _refuse_profile_owned_login(provider: str) -> None:
+    """``auth.profile_owned_pools: root``: a single-use OAuth login is never added inside a named profile.
+
+    A login added there becomes the profile's own pool and hides the root pool's logins from it; this is easy
+    to hit unnoticed when an agent in a profile session runs ``hermes auth add`` in its terminal."""
+    from hermes_cli.auth_oauth_grants import SINGLE_USE_REFRESH_POOL_PROVIDERS
+    from hermes_cli.config import load_config_readonly
+
+    if provider not in SINGLE_USE_REFRESH_POOL_PROVIDERS or auth_mod._global_auth_file_path() is None:
+        return
+    auth_cfg = (load_config_readonly() or {}).get("auth")
+    if not isinstance(auth_cfg, dict) or str(auth_cfg.get("profile_owned_pools") or "allow").lower() != "root":
+        return
+    raise SystemExit(
+        f"Not added: auth.profile_owned_pools is 'root', so {provider} logins live only in the root store, "
+        f"which every profile reads. A login added in this profile would hide those logins from it. "
+        f"Run `hermes -p default auth add {provider}` instead.")
+
+
 def auth_add_command(args) -> None:
     provider = _normalize_provider(getattr(args, "provider", ""))
     if dispatch_plugin_auth("add", args, provider):
         return
+    _refuse_profile_owned_login(provider)
     configured_provider = _configured_provider_entry(provider)
     if not _is_known_provider(provider, configured_provider):
         raise _unknown_provider_exit(provider)

@@ -1009,3 +1009,88 @@ def test_terminal_verdict_for_current_token_generation_still_persists(fleet):
     assert row["refresh_token"] == "sk-ant-ort-RT0"
     assert row["last_status"] == STATUS_DEAD
     assert pool.select() is None
+
+
+def _claude_code_login(fleet) -> None:
+    """Claude Code's own login, which every profile reads (``CLAUDE_CONFIG_DIR`` is the fake home)."""
+    home = fleet["root"].parent / "fakehome"
+    (home / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-ant-oat01-CC", "refreshToken": "sk-ant-ort-CC",
+        "expiresAt": int((time.time() + 8 * 3600) * 1000)}}), encoding="utf-8")
+
+
+def test_profile_left_with_only_its_seeded_claude_code_row_reads_the_root_pool_again(fleet):
+    """A profile's own ``auth add`` row brings the seeded ``claude_code`` row into the profile store. Once the
+    own row is gone (removed, or pruned dead), that leftover seed must not keep hiding every root login."""
+    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential, load_pool
+    from hermes_cli.auth import read_credential_pool
+
+    _claude_code_login(fleet)
+    kid = _profile(fleet, "kid")
+    (kid / "config.yaml").write_text("model:\n  provider: anthropic\n", encoding="utf-8")
+    fleet["use"](kid)
+    load_pool("anthropic").add_entry(PooledCredential(
+        provider="anthropic", id="own001", label="mine", auth_type=AUTH_TYPE_OAUTH, priority=0,
+        source="manual:hermes_pkce", access_token="sk-ant-oat01-MINE", refresh_token="rt-mine",
+    ))
+    fleet["use"](kid)
+    load_pool("anthropic")  # a later process seeds Claude Code's login next to the profile's own row
+    assert sorted(r["source"] for r in fleet["rows"](kid)) == ["claude_code", "manual:hermes_pkce"]
+
+    store = json.loads((kid / "auth.json").read_text(encoding="utf-8"))
+    store["credential_pool"]["anthropic"] = [
+        r for r in store["credential_pool"]["anthropic"] if r["source"] == "claude_code"]
+    (kid / "auth.json").write_text(json.dumps(store), encoding="utf-8")
+
+    fleet["use"](kid)
+    assert "abc123" in [e.id for e in load_pool("anthropic").entries()], "a seeded claude_code row hid the root pool"
+    assert [r["id"] for r in read_credential_pool("anthropic")] == ["abc123"]
+    assert [r["id"] for r in read_credential_pool()["anthropic"]] == ["abc123"]
+    assert [r["id"] for r in fleet["rows"](fleet["root"])] == ["abc123"]
+
+
+def test_a_seeded_claude_code_row_is_still_used_when_the_root_pool_is_empty(fleet):
+    from hermes_cli.auth import read_credential_pool
+
+    root_file = fleet["root"] / "auth.json"
+    store = json.loads(root_file.read_text(encoding="utf-8"))
+    store["credential_pool"].pop("anthropic")
+    root_file.write_text(json.dumps(store), encoding="utf-8")
+    kid = _profile(fleet, "kid")
+    (kid / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"anthropic": [{
+        "id": "cc0001", "label": "claude_code", "auth_type": "oauth", "priority": 0, "source": "claude_code"}]}}),
+        encoding="utf-8")
+
+    fleet["use"](kid)
+    assert [r["id"] for r in read_credential_pool("anthropic")] == ["cc0001"]
+
+
+@pytest.mark.parametrize("policy,refused", [("root", True), ("allow", False)])
+def test_profile_owned_pools_root_refuses_a_single_use_login_inside_a_named_profile(
+        fleet, monkeypatch, policy, refused):
+    from argparse import Namespace
+
+    from hermes_cli import auth_commands
+
+    monkeypatch.setattr(auth_commands, "_add_credential", lambda *a, **kw: pytest.fail("login started"))
+    kid = _profile(fleet, "kid")
+    (kid / "config.yaml").write_text(f"auth:\n  profile_owned_pools: {policy}\n", encoding="utf-8")
+    fleet["use"](kid)
+    args = Namespace(provider="anthropic", auth_type="oauth", label=None, priority=None, api_key=None)
+    if refused:
+        with pytest.raises(SystemExit, match="hermes -p default auth add anthropic"):
+            auth_commands.auth_add_command(args)
+        assert fleet["rows"](kid) is None
+    else:
+        with pytest.raises(pytest.fail.Exception, match="login started"):
+            auth_commands.auth_add_command(args)
+
+    # The root profile itself, and API-key providers in the profile, are never refused.
+    (fleet["root"] / "config.yaml").write_text("auth:\n  profile_owned_pools: root\n", encoding="utf-8")
+    fleet["use"](fleet["root"])
+    with pytest.raises(pytest.fail.Exception, match="login started"):
+        auth_commands.auth_add_command(args)
+    fleet["use"](kid)
+    with pytest.raises(pytest.fail.Exception, match="login started"):
+        auth_commands.auth_add_command(Namespace(
+            provider="openrouter", auth_type="api-key", label=None, priority=None, api_key="sk-or-v1-x"))

@@ -46,7 +46,7 @@ from hermes_cli.auth_device_flow import (
     _resolve_verify, _ssh_user_at_host)
 from hermes_cli.auth_oauth_grants import (
     SINGLE_USE_REFRESH_POOL_PROVIDERS, _oauth_heal_clean_marks, _oauth_heal_notices,
-    consume_oauth_heal_notices, heal_forked_single_use_oauth_grants,
+    consume_oauth_heal_notices, heal_forked_single_use_oauth_grants, profile_pool_slice_wins,
     strip_cloned_single_use_oauth_grants)
 from hermes_cli.auth_nous import (
     NOUS_SESSION_TERMINAL, NOUS_SESSION_UNKNOWN, NOUS_SESSION_VALID, _ALLOWED_NOUS_INFERENCE_HOSTS,
@@ -935,7 +935,7 @@ def read_credential_pool(provider_id: Optional[str] = None) -> dict[str, Any]:
     """Return the persisted credential pool, or one provider slice.
 
     In profile mode the global-root ``auth.json`` is a read-only fallback applied per provider ONLY
-    when the profile has zero entries for it (``hermes auth add`` in the profile shadows global)."""
+    when the profile owns no entries for it (``hermes auth add`` there shadows global; ``profile_pool_slice_wins``)."""
     pool = _load_auth_store().get("credential_pool")
     pool = pool if isinstance(pool, dict) else {}
     global_pool = _load_global_auth_store().get("credential_pool")
@@ -947,14 +947,14 @@ def read_credential_pool(provider_id: Optional[str] = None) -> dict[str, Any]:
             existing = merged.get(gp_key)
             if not (isinstance(gp_entries, list) and gp_entries):
                 continue
-            if not (isinstance(existing, list) and existing):  # profile wins when it has ANY entries
+            if not profile_pool_slice_wins(existing, gp_entries):  # profile wins with rows it owns
                 merged[gp_key] = list(gp_entries)
         return merged
 
     provider_entries = pool.get(provider_id)
-    if isinstance(provider_entries, list) and provider_entries:
-        return list(provider_entries)
     global_entries = global_pool.get(provider_id)
+    if profile_pool_slice_wins(provider_entries, global_entries):
+        return list(provider_entries)
     return list(global_entries) if isinstance(global_entries, list) else []
 
 

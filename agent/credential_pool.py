@@ -30,7 +30,7 @@ from agent.credential_persistence import (
     sanitize_borrowed_credential_payload,
 )
 import hermes_cli.auth as auth_mod
-from hermes_cli.auth_oauth_grants import owned_profile_reads_root_state
+from hermes_cli.auth_oauth_grants import owned_profile_reads_root_state, pool_slice, profile_pool_slice_wins
 from hermes_cli.auth import (
     CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS,
     PROVIDER_REGISTRY,
@@ -790,10 +790,9 @@ def _singleton_target_for_entry(pool: CredentialPool, entry: PooledCredential) -
 
 
 def _store_owns_pool_provider(auth_store: dict[str, Any], provider: str) -> bool:
-    """True when an already-loaded *auth_store* has its own rows for *provider*."""
-    pool = auth_store.get("credential_pool")
-    entries = pool.get(provider) if isinstance(pool, dict) else None
-    return isinstance(entries, list) and bool(entries)
+    """True when an already-loaded *auth_store* has rows for *provider* that hide the root's (``read_credential_pool``)."""
+    root = pool_slice(auth_mod._load_global_auth_store(), provider)
+    return profile_pool_slice_wins(pool_slice(auth_store, provider), root)
 
 
 def _profile_owns_pool_provider(provider: str) -> bool:

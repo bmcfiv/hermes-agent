@@ -2259,6 +2259,11 @@ auth:
   # no usable login of its own. Their refresh tokens are single-use, so two programs on one login
   # can log each other out; set false to make Hermes use only its own logins.
   adopt_external_logins: true
+  # A named profile's first `hermes auth add <provider>` gives it a pool of its own, which hides the
+  # root profile's logins for that provider. "root": refuse that inside a named profile for the
+  # single-use OAuth providers (anthropic, openai-codex, xai-oauth, nous); add them with
+  # `hermes -p default auth add <provider>`. "allow" (default) keeps profile-owned pools.
+  profile_owned_pools: allow
   # How `hermes auth add openai-codex` / `hermes model` sign in to OpenAI Codex.
   #   device_code (default) — open a URL and enter a code.
   #   browser — authorization-code + PKCE on http://localhost:1455/auth/callback (the redirect

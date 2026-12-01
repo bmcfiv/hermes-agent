@@ -244,6 +244,16 @@ without a Codex credential until you run `hermes auth add openai-codex` in *that
 interactively. Profiles that should share one login can point at the same `HERMES_HOME` instead of
 each holding a copy of a single-use refresh token.
 
+**Named profiles and the root pool.** A named profile with no rows of its own for a provider reads the
+root profile's pool. Its first `hermes -p <profile> auth add <provider>` gives it a pool of its own, which
+hides the root's logins for that provider from it. A row Hermes seeds from Claude Code's
+`~/.claude/.credentials.json` is not the profile's own (every profile reads that file alike): once the
+profile's own login is removed or pruned, the profile reads the root pool again even if that seeded row
+stayed behind. To keep single-use OAuth logins (`anthropic`, `openai-codex`, `xai-oauth`, `nous`) in the
+root store only, set `auth.profile_owned_pools: root` in the profile's `config.yaml`; `hermes auth add` for
+those providers is then refused inside that profile (add them with `hermes -p default auth add <provider>`).
+The default, `allow`, keeps profile-owned pools.
+
 **A cooling-down or dead credential is not a blank install.** When a configured profile starts the
 CLI while its only credential is benched or quarantined, startup prints the failure and, for a bench,
 the remaining cooldown (or the `hermes auth add <provider>` re-login for a dead one) — the first-run

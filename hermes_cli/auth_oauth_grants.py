@@ -30,6 +30,30 @@ SINGLE_USE_REFRESH_POOL_PROVIDERS = frozenset({"anthropic", "openai-codex", "xai
 # into a profile re-seeds a forked pool row on the profile's next ``load_pool()``.
 SINGLE_USE_OAUTH_SINGLETON_FILES = (".anthropic_oauth.json",)
 
+# Seeded from Claude Code's ``~/.claude/.credentials.json``, which every profile reads alike: not a profile's own row.
+SHARED_AMBIENT_POOL_SOURCES = frozenset({"claude_code"})
+
+
+def pool_slice(auth_store: Any, provider: str) -> Optional[list]:
+    """The ``credential_pool.<provider>`` rows of a loaded auth store, or None."""
+    pool = auth_store.get("credential_pool") if isinstance(auth_store, dict) else None
+    entries = pool.get(provider) if isinstance(pool, dict) else None
+    return entries if isinstance(entries, list) else None
+
+
+def profile_pool_slice_wins(entries: Any, root_entries: Any) -> bool:
+    """True when a profile's rows for one provider hide the global root's rows for it.
+
+    Only rows the profile owns do; shared ambient seeds (``claude_code``) do not. Otherwise a profile left with
+    just its seeded ``claude_code`` row (its own ``auth add`` row removed, or pruned dead) would shadow every
+    root login with that one borrowed login. With nothing at root, whatever the profile holds is used."""
+    if not (isinstance(entries, list) and entries):
+        return False
+    owned = any(isinstance(e, dict) and str(e.get("source") or "") not in SHARED_AMBIENT_POOL_SOURCES
+                for e in entries)
+    return owned or not (isinstance(root_entries, list) and root_entries)
+
+
 # Providers whose device-code grants live under ``providers.<id>`` (not only the pool).
 # Only a block carrying a refresh token is a forkable grant: an agent_key-only ``nous`` block is
 # not single-use and must survive.
