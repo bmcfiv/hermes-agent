@@ -666,12 +666,12 @@ def multiplexed_profile_refusal(profile: Optional[str], verb: str) -> Optional[s
 def live_session_refusal(profile: Optional[str], verb: str) -> Optional[str]:
     """Refusal text when the gateway ``verb`` would act on has live sessions, else None. Asked before
     spawning: the child refuses the same way, but into an action log the UI never reads."""
-    from hermes_cli.gateway_lifecycle_guards import refusal_lines
+    from hermes_cli.gateway_lifecycle_guards import host_owner_in_scope, refusal_lines
     from hermes_cli.web_server_profiles import _resolve_profile_dir
     homes = [_resolve_profile_dir(_own_profile_selector(profile) or "default")]
     from gateway.host_attach import host_gateway
     owner = host_gateway()
-    if owner is not None:
+    if owner is not None and host_owner_in_scope(owner, homes[0]):
         homes.append(Path(owner.home))
     lines = refusal_lines(verb, homes, flag_hint=f"POST /api/gateway/{verb}?interrupt=true")
     return "\n".join(lines) or None

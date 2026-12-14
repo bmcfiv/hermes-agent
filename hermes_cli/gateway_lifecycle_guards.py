@@ -49,11 +49,31 @@ def live_work(home: Path, profile: Optional[str] = None) -> Optional[dict[str, A
     return None if profile else _live_work_from_state(home)
 
 
-def _candidate_homes(system: bool = False) -> list[Path]:
+def host_owner_in_scope(owner, our_home: Path, *, all_verb: bool = False) -> bool:
+    """Does a stop/restart issued for ``our_home`` reach the live host owner ``owner``?
+
+    ``--all`` names the host gateway outright. Otherwise only an owner that serves this profile is
+    in scope, or one whose served set is not known yet (fail closed). The host record is per OS user
+    and the first gateway to start claims it, so on a one-gateway-per-profile fleet it can name
+    ANOTHER profile's standalone gateway. That gateway's live turns are not this profile's: guarding
+    them refused every other profile's stop/restart until that unrelated turn ended.
+    """
+    if all_verb or not getattr(owner, "served_known", False):
+        return True
+    serves = getattr(owner, "serves", None)
+    if not callable(serves):
+        return True
+    from gateway.host_attach import profile_name_for_home
+
+    return bool(serves(profile_name_for_home(our_home)))
+
+
+def _candidate_homes(system: bool = False, all_verb: bool = False) -> list[Path]:
     """Homes whose gateway a stop/restart from here takes down, in order: the system unit's pinned home
     (``sudo`` strips HERMES_HOME, so this process sees root's), this home's own gateway (a ``--force``
-    standalone one included), then the live host owner that serves it. Only READS the unit: a foreign
-    unit is skipped here and refused by the systemd verb before it adopts any home."""
+    standalone one included), then the live host owner when it serves this profile (or ``--all``,
+    see :func:`host_owner_in_scope`). Only READS the unit: a foreign unit is skipped here and refused
+    by the systemd verb before it adopts any home."""
     from hermes_cli import gateway as gw, gateway_service_owner
 
     homes = [gw.get_hermes_home()]
@@ -63,7 +83,8 @@ def _candidate_homes(system: bool = False) -> list[Path]:
             not in homes):
         homes.insert(0, unit_home)
     owner = gw._host_multiplexer_for_all_verb()
-    if owner is not None and Path(owner.home) not in homes:
+    if (owner is not None and Path(owner.home) not in homes
+            and host_owner_in_scope(owner, gw.get_hermes_home(), all_verb=all_verb)):
         homes.append(Path(owner.home))
     return homes
 
@@ -103,7 +124,7 @@ def refuse_while_sessions_live(verb: str, args, *, host_home: Optional[Path] = N
         # No answer (control socket down) proceeds: the park marker path exists for exactly that host.
         lines = refusal_lines(verb, [Path(host_home)], profile=profile, flag_hint=hint)
     else:
-        lines = refusal_lines(verb, _candidate_homes(getattr(args, "system", False)))
+        lines = refusal_lines(verb, _candidate_homes(getattr(args, "system", False), getattr(args, "all", False)))
     if not lines:
         return
     from hermes_cli.gateway import print_error, print_warning

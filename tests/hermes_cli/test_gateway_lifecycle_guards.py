@@ -325,3 +325,82 @@ def test_live_sessions_ask_yes_no_on_a_terminal(monkeypatch, capsys, answer):
             guards.refuse_while_sessions_live(verb, args, host_home="/h", profile="coder")
         assert "Cancelled" in capsys.readouterr().out
     assert asked == [False]
+
+
+# ── The host owner is in scope only when it serves this profile ──────────────────────────────────
+
+
+def _standalone_owner(home, serves=("sami",), served_known=True):
+    from gateway.host_attach import HostGateway
+    return HostGateway(9001, home, tuple(serves), served_known=served_known, standalone=True)
+
+
+def _other_profiles_live_turn(monkeypatch, tmp_path, owner):
+    """Profile ``coder`` has no gateway of its own; the per-user host record names ``owner``, which is
+    busy with a chat turn of ITS profile."""
+    from gateway import control_socket
+    from hermes_cli import gateway_profile_lifecycle as gpl
+    coder_home = tmp_path / "profiles" / "coder"
+    coder_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(coder_home))
+    sami_work = {"active_agents": 1, "active_work": [
+        {"kind": "chat", "session": "agent:sami:api:dm:1", "pid": 9001, "elapsed_s": 300.0}]}
+    asked: list = []
+    monkeypatch.setattr(control_socket, "query_gateway_control", lambda home, verb, **kw: asked.append(Path(home)) or (
+        sami_work if verb == "active-work" and Path(home) == Path(owner.home) else None))
+    monkeypatch.setattr(gw, "_current_profile_name", lambda: "coder")
+    monkeypatch.setattr(gpl, "get_hermes_home", lambda: coder_home)
+    monkeypatch.setattr(gw, "_host_multiplexer_for_all_verb", lambda: owner)
+    monkeypatch.setattr(gw, "_served_by_another_host_gateway", lambda: None)
+    monkeypatch.setattr(gw, "named_profile_served_by_running_multiplexer", lambda: False)
+    monkeypatch.setattr(gw, "find_gateway_pids", lambda *a, **k: [])
+    monkeypatch.setattr(gw, "supports_systemd_services", lambda: False)
+    monkeypatch.setattr(gw, "_dispatch_via_service_manager_if_s6", lambda *a, **k: False)
+    return asked
+
+
+def test_stop_ignores_another_profiles_standalone_gateway_holding_the_host_record(tmp_path, monkeypatch, capsys):
+    """One gateway per profile; ``sami``'s standalone gateway started first and holds the host record.
+    ``hermes -p coder gateway stop`` must not refuse on sami's live turn: it never touches that gateway,
+    and refusing made every other profile's stop fail until sami's turn ended."""
+    owner = _standalone_owner(tmp_path / "profiles" / "sami")
+    asked = _other_profiles_live_turn(monkeypatch, tmp_path, owner)
+    stopped: list = []
+    monkeypatch.setattr(gw, "_stop_installed_service", lambda system: False)
+    monkeypatch.setattr(gw, "stop_profile_gateway", lambda: stopped.append("coder") or True)
+
+    gw._cmd_stop(SimpleNamespace(all=False, system=False, interrupt=False))
+
+    out = capsys.readouterr().out
+    assert stopped == ["coder"]
+    assert "live session" not in out and "agent:sami" not in out
+    assert Path(owner.home) not in asked
+
+
+@pytest.mark.parametrize("owner_kw, all_verb", [
+    ({"serves": ("sami", "coder")}, False),   # a multiplexer that serves coder: its turns are coder's to stop
+    ({"serves": (), "served_known": False}, False),  # served set unknown: fail closed
+    ({"serves": ("sami",)}, True),            # --all names the host gateway itself
+])
+def test_host_owner_still_guards_when_it_is_in_scope(tmp_path, monkeypatch, owner_kw, all_verb):
+    from hermes_cli import gateway_lifecycle_guards as guards
+    owner = _standalone_owner(tmp_path / "profiles" / "sami", **owner_kw)
+    _other_profiles_live_turn(monkeypatch, tmp_path, owner)
+
+    assert Path(owner.home) in guards._candidate_homes(all_verb=all_verb)
+    assert guards.refusal_lines("stop", guards._candidate_homes(all_verb=all_verb))
+
+
+def test_dashboard_refusal_ignores_another_profiles_standalone_host_owner(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from gateway import host_attach
+    from hermes_cli import web_server_gateway
+    owner = _standalone_owner(tmp_path / "profiles" / "sami")
+    _other_profiles_live_turn(monkeypatch, tmp_path, owner)
+    monkeypatch.setattr(host_attach, "host_gateway", lambda **kw: owner)
+    monkeypatch.setattr(web_server_gateway, "_own_profile_selector", lambda profile: profile)
+    from hermes_cli import web_server_profiles
+    monkeypatch.setattr(web_server_profiles, "_resolve_profile_dir", lambda name: tmp_path / "profiles" / name)
+
+    assert web_server_gateway.live_session_refusal("coder", "restart") is None
+    assert "agent:sami:api:dm:1" in web_server_gateway.live_session_refusal("sami", "restart")
