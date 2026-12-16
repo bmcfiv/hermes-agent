@@ -446,7 +446,10 @@ class InProcessCronScheduler(CronScheduler):
         from cron.scheduler_ownership import register_ticked_homes
         from hermes_constants import get_process_hermes_home
         from cron.dispatch_hold import note_dispatching, note_held
+        from cron.mount_gate import wrap_can_dispatch
 
+        # Opt-in: hold dispatch until cron.wait_for_mounts are mounted (bounded); identity when unset.
+        can_dispatch = wrap_can_dispatch(can_dispatch)
         logger.info("In-process cron scheduler started (interval=%ds)", interval)
 
         # Multiplex: tick EACH profile's store every cycle, heartbeats/recovery scoped per profile.

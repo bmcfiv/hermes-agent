@@ -960,6 +960,19 @@ cron:
 
 Or set the `HERMES_CRON_MEDIA_SEND_TIMEOUT` environment variable. The resolution order is: env var → config.yaml → 300s default. A timed-out attachment is recorded in the job's run status as a partial delivery failure (the text still delivers).
 
+## Waiting for data volumes after login or reboot
+
+If your jobs read data from a volume that comes back a little after the gateway does (a disk image attached by a login agent, a network share, an external drive), the first ticks after a logout/login or reboot can fire every due script job against an empty mount point, and each fails ("unable to open database file", "Permission denied") until the volume returns. List those volumes and the built-in ticker holds dispatch until every one is a mount point:
+
+```yaml
+# ~/.hermes/config.yaml
+cron:
+  wait_for_mounts: [/Volumes/Data]   # every path must be a mount point; [] (default) = off
+  wait_for_mounts_max_seconds: 600   # longest hold per episode
+```
+
+While a listed path is missing, a tick is skipped the same way as during a gateway drain: due jobs stay due and fire on the first tick after the volume is back. The hold is bounded: after `wait_for_mounts_max_seconds` dispatch resumes anyway (jobs then fail as they would without the setting) and one error is logged; the episode resets once every path is mounted again. The setting is read when the scheduler starts, so restart the gateway after changing it.
+
 ## Bot Chat delivery completion
 
 A `bot-chat` delivery is admitted to the target profile's running gateway and executed there as a full agent turn. The job's run status records the admission receipt (`delivery_outcome=queued`) until the target's durable receipt settles; a retry of the same run reuses the same receipt and never re-admits. If the target profile's gateway is not running, the run is recorded `delivery_failed` and no local fallback turn is run.
