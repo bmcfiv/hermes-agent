@@ -19,6 +19,7 @@ from hermes_cli.callbacks import prompt_for_secret
 from typing import Optional
 
 _TIMED_OUT = object()  # sentinel returned by _poll_modal_queue when the deadline passes
+_WITHDRAWN = object()  # put on the approval queue when the gateway settled the prompt elsewhere
 
 # Typed answers accepted by the slash-confirm modal, mapped onto the canonical choice values.
 _CONFIRM_ALIASES = {
@@ -1042,6 +1043,18 @@ class CLIModalMixin:
         elif method == "secret" and getattr(self, "_secret_state", None):
             self._cancel_secret_capture()
 
+    def _withdraw_gateway_approval(self) -> bool:
+        """The gateway settled the approval this CLI's panel is showing (``approval.settled``: answered in
+        another viewer, or expired there): close the panel so the blocked agent thread returns. Called from
+        the gateway connection's thread; False when no panel is open yet."""
+        state = self._approval_state
+        if not state:
+            return False
+        self._approval_state = None
+        state["response_queue"].put(_WITHDRAWN)  # ty: ignore[missing-union-attribute]
+        self._invalidate()  # ty: ignore[missing-attribute]
+        return True
+
     def _sudo_password_callback(self) -> str:
         """Prompt for a sudo password through the prompt_toolkit UI (agent thread); clarify-style
         state + queue answered by the Enter binding."""
@@ -1101,6 +1114,8 @@ class CLIModalMixin:
             self._approval_state = None
             self._approval_deadline = 0
             self._paint_now()
+            if result is _WITHDRAWN:
+                return "withdrawn"  # never an approval: the gateway already holds the decision
             if result is _TIMED_OUT:
                 _cprint(f"\n{_DIM}  {t('cli.approval.timeout_denying')}{_RST}")
                 self._persist_prompt_summary(

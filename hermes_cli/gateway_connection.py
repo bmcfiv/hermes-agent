@@ -77,6 +77,9 @@ class SessionState:
         # Called (loop thread) with each ``request.cancel`` payload: the agent thread may be parked in a
         # modal answering that very request (another viewer settled it), so it cannot read the queue.
         self.request_listeners: list = []
+        # Called (loop thread) with each ``approval.settled`` payload, for the same reason: the agent thread
+        # may be parked in the local approval modal for a prompt another viewer (Desktop, a phone) answered.
+        self.approval_listeners: list = []
         # A gateway-admitted notification turn the idle CLI queued a header for (gateway_tools_notify).
         self.admitted_turn: dict | None = None
         # The owner's pending admissions as last published (snapshot or ``session.info``), and the
@@ -140,6 +143,9 @@ class SessionState:
             self.apply_usage(payload if flat else nested)
         elif kind == "request.cancel" and isinstance(payload, dict):
             for listener in list(self.request_listeners):
+                listener(payload)
+        elif kind == "approval.settled" and isinstance(payload, dict):
+            for listener in list(self.approval_listeners):
                 listener(payload)
         elif kind == "session.replay_gap":
             self.gaps += 1

@@ -1168,3 +1168,96 @@ def test_startup_resume_builds_the_agent_with_the_sessions_todos(make_agent):
     agent.connection.state("local-resumed").apply_event("todo.updated", {"todos": later, "revision": 3})
     resumed._todo_store = TodoStore()
     assert resumed._todo_store.snapshot() == {"todos": later, "revision": 3}
+
+
+def _approval_panel(monkeypatch, timeout=60):
+    """Main's real approval panel (``CLIModalMixin._approval_callback``) on a bare CLI stub."""
+    import cli
+    from tests.hermes_cli.test_cli_clarify_batch import _make_cli_stub
+    monkeypatch.setattr(cli, "CLI_CONFIG", {"approvals": {"timeout": timeout}})
+    panel = _make_cli_stub()
+    panel._approval_state = None
+    panel._approval_deadline = 0
+    panel._approval_lock = threading.Lock()
+    panel._ring_bell = lambda **kw: None
+    panel._invalidate = lambda *a, **k: None
+    return panel
+
+
+def _approval_request(prompt_id="p1"):
+    return frame("approval.request", {"kind": "approval", "prompt_id": prompt_id, "execution_generation": 7,
+                                      "command": "<write to SOUL.md>", "description": "protected",
+                                      "choices": ["once", "deny"]})
+
+
+def _run_turn_with_panel(agent, panel):
+    from tools.terminal_tool import set_approval_callback
+    out = {}
+
+    def run():
+        set_approval_callback(panel._approval_callback)
+        try:
+            out.update(agent.run_conversation("edit it"))
+        finally:
+            set_approval_callback(None)
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(10)
+    return worker, out
+
+
+def test_an_approval_answered_in_another_viewer_releases_mains_panel(make_agent, monkeypatch):
+    """A one-shot (`chat -Q`, McHome's new-session job) parks the agent thread in main's approval panel.
+    When the owner answers the card on another surface the gateway publishes ``approval.settled``; the
+    panel must close then, not when approvals.timeout ends, and this viewer must send no answer of its
+    own (the gateway already decided)."""
+    panel = _approval_panel(monkeypatch)
+    settled = frame("approval.settled", {"prompt_id": "p1", "execution_generation": 7}, admission=None)
+    agent, client = make_agent([_approval_request(), "wait", settled,
+                                frame("message.complete", {"text": "denied", "outcome": "completed"})],
+                               approval_withdraw_callback=panel._withdraw_gateway_approval)
+    worker, out = _run_turn_with_panel(agent, panel)
+    assert not worker.is_alive(), "the CLI sat in its approval panel after the prompt was settled"
+    assert panel._approval_state is None
+    assert out.get("final_response") == "denied"
+    assert "approval.respond" not in dict(client.calls)
+
+
+def test_an_approval_settled_before_its_request_is_read_opens_no_panel(make_agent):
+    asked = []
+    from tools.terminal_tool import set_approval_callback
+    settled = frame("approval.settled", {"prompt_id": "p1", "execution_generation": 7}, admission=None)
+    agent, client = make_agent([settled, _approval_request(), frame("message.complete", {"text": "ok", "outcome": "completed"})],
+                               approval_withdraw_callback=lambda: False)
+    # The settle is applied on the connection thread before the pump reads the request behind it.
+    agent._on_approval_settled({"prompt_id": "p1"})
+    set_approval_callback(lambda *a, **k: asked.append(a) or "once")
+    try:
+        agent.run_conversation("edit it")
+    finally:
+        set_approval_callback(None)
+    assert asked == []
+    assert "approval.respond" not in dict(client.calls)
+
+
+def test_an_unanswered_approval_still_times_out_to_deny(make_agent, monkeypatch):
+    """Nobody answers anywhere: the panel's own timeout ends the wait and this viewer refuses, as before."""
+    import cli
+    panel = _approval_panel(monkeypatch, timeout=0)
+    monkeypatch.setattr(cli, "_cprint", lambda *a, **k: None)
+    agent, client = make_agent([_approval_request(), frame("message.complete", {"text": "blocked", "outcome": "completed"})])
+    worker, _out = _run_turn_with_panel(agent, panel)
+    assert not worker.is_alive()
+    respond = dict(client.calls)["approval.respond"]
+    assert respond["prompt_id"] == "p1" and respond["choice"] == "deny"
+
+
+def test_a_settle_for_another_approval_leaves_the_panel_open(make_agent):
+    agent, _client = make_agent([])
+    closed = []
+    agent.approval_withdraw_callback = lambda: closed.append(True) or True
+    agent._open_approval = "p-mine"
+    agent._on_approval_settled({"prompt_id": "p-other", "execution_generation": 7})
+    assert closed == []
+    agent._on_approval_settled({"prompt_id": "p-mine", "execution_generation": 7})
+    assert closed == [True]

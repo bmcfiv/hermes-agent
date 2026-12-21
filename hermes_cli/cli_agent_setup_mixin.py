@@ -719,6 +719,8 @@ class CLIAgentSetupMixin:
                 model_confirm_callback=None if single_query_mode else self._confirm_owner_model_switch,
                 # Another viewer answering the gateway's clarify/sudo/secret request closes this modal.
                 modal_withdraw_callback=None if single_query_mode else self._withdraw_gateway_modal,
+                # Another viewer answering the gateway's approval closes main's approval panel (-q too).
+                approval_withdraw_callback=self._withdraw_gateway_approval,  # ty: ignore[missing-attribute]
                 one_turn=one_turn,
                 one_turn_reasoning=(pending_one_turn or {}).get("one_turn_reasoning") if one_turn else None,
                 one_turn_alias=(pending_one_turn or {}).get("one_turn_alias", "") if one_turn else "",

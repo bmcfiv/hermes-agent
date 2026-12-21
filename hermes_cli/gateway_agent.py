@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 # How long a turn waits for its settlement after an interrupt (main: cli_chat_turn_mixin 10 s).
 INTERRUPT_SETTLE_SECONDS = 10.0
 _POLL = 0.1
+# ``approval.settled`` ids remembered so a settle read before its own request never opens a modal.
+_SETTLED_APPROVALS_KEPT = 64
+# A settle racing the modal's first paint: retry the close every 50 ms for up to 2 s.
+_APPROVAL_WITHDRAW_RETRY = 0.05
+_APPROVAL_WITHDRAW_TRIES = 40
 # ``steer()`` / ``redirect()``'s reply when the owner consumed the text as a typed voice stop (TUI-26):
 # truthy, so a caller that only asks "taken?" never re-queues it.
 VOICE_STOPPED = "voice_stopped"
@@ -99,6 +104,7 @@ class GatewayAgent:
                  tool_gen_callback=None, notice_callback=None, notice_clear_callback=None,
                  reaction_callback=None, interim_assistant_callback=None, connection=None,
                  push_reasoning=False, model_confirm_callback=None, modal_withdraw_callback=None,
+                 approval_withdraw_callback=None,
                  one_turn=False, one_turn_reasoning=None, one_turn_alias="", **_ignored):
         conn = connection or getattr(session_db, "connection", None)
         if conn is None:
@@ -137,6 +143,13 @@ class GatewayAgent:
         # (``request.cancel``: another viewer answered, the turn ended); called off the agent thread.
         self.modal_withdraw_callback = modal_withdraw_callback
         self._open_request = None  # (request id, method) of the server request a modal is answering
+        # Closes the CLI's open approval modal (True when one was open) once the gateway settles that
+        # prompt from another surface; called off the agent thread. Set in -q too: a one-shot otherwise
+        # sits out the whole approvals.timeout after the answer already landed.
+        self.approval_withdraw_callback = approval_withdraw_callback
+        self._approval_guard = threading.Lock()
+        self._open_approval = None  # prompt id of the approval.request the local modal is answering
+        self._settled_approvals: dict = {}  # prompt ids the gateway settled (recent, bounded)
         # Set by the CLI after construction: a ``session.control.update`` mid-turn (a tool moved the goal
         # or loop) marks its mirrored managers stale; the dock re-reads them off this thread.
         self.control_update_callback = None
@@ -212,6 +225,7 @@ class GatewayAgent:
         state = self._state()
         state.usage_listeners.append(self.apply_session_usage)
         state.request_listeners.append(self._on_request_withdrawn)
+        state.approval_listeners.append(self._on_approval_settled)
         if state.usage:
             self.apply_session_usage(state.usage)
 
@@ -387,6 +401,8 @@ class GatewayAgent:
             left.usage_listeners.remove(self.apply_session_usage)
         with suppress(ValueError):
             left.request_listeners.remove(self._on_request_withdrawn)
+        with suppress(ValueError):
+            left.approval_listeners.remove(self._on_approval_settled)
         store = self._session_db
         if store is not None and hasattr(store, "attach"):
             try:
@@ -403,6 +419,8 @@ class GatewayAgent:
             state.usage_listeners.append(self.apply_session_usage)
         if self._on_request_withdrawn not in state.request_listeners:
             state.request_listeners.append(self._on_request_withdrawn)
+        if self._on_approval_settled not in state.approval_listeners:
+            state.approval_listeners.append(self._on_approval_settled)
         self._apply_info(state.info)
         if state.usage:
             self.apply_session_usage(state.usage)
@@ -1108,14 +1126,28 @@ class GatewayAgent:
         from tools.terminal_tool import _get_approval_callback
         callback = _get_approval_callback()
         choices = list(payload.get("choices") or [])
+        prompt_id = payload.get("prompt_id")
+        with self._approval_guard:
+            if prompt_id in self._settled_approvals:
+                return  # answered on another surface before this frame was read: nothing left to ask
+            self._open_approval = prompt_id
         choice = "deny"
-        if callback is not None:
-            try:
-                choice = callback(payload.get("command") or "", payload.get("description") or "",
-                                  allow_permanent="always" in choices, allow_session="session" in choices,
-                                  smart_denied=False)
-            except TypeError:
-                choice = callback(payload.get("command") or "", payload.get("description") or "")
+        try:
+            if callback is not None:
+                try:
+                    choice = callback(payload.get("command") or "", payload.get("description") or "",
+                                      allow_permanent="always" in choices, allow_session="session" in choices,
+                                      smart_denied=False)
+                except TypeError:
+                    choice = callback(payload.get("command") or "", payload.get("description") or "")
+        finally:
+            with self._approval_guard:
+                self._open_approval = None
+                settled = prompt_id in self._settled_approvals
+        if settled:
+            # The gateway already settled it (another viewer's answer, or its own timeout): the decision
+            # is the gateway's, so this closed modal sends nothing and the pump reads the rest of the turn.
+            return
         if choice not in choices:
             choice = "deny"
         self.connection.call("approval.respond", session_id=self.session_id,
@@ -1195,6 +1227,40 @@ class GatewayAgent:
             self.modal_withdraw_callback(current[1])
         except Exception:  # health: allow BLE001 -- a broken teardown must not stop the connection pump
             logger.debug("modal withdraw for %s failed", current[1], exc_info=True)
+
+    def _on_approval_settled(self, payload):
+        """``approval.settled`` (connection loop thread): remember the prompt, and close the local modal
+        when it is the one this agent thread is parked in, so the turn's remaining frames are read now
+        rather than after approvals.timeout. Closing never answers: the gateway already decided."""
+        prompt_id = payload.get("prompt_id")
+        if not prompt_id:
+            return
+        with self._approval_guard:
+            self._settled_approvals[prompt_id] = None
+            while len(self._settled_approvals) > _SETTLED_APPROVALS_KEPT:
+                self._settled_approvals.pop(next(iter(self._settled_approvals)))
+        self._withdraw_open_approval(prompt_id, _APPROVAL_WITHDRAW_TRIES)
+
+    def _withdraw_open_approval(self, prompt_id, tries):
+        """Close the modal answering *prompt_id* while it is still open. The agent thread marks the prompt
+        open just before the modal draws its panel, so a settle landing in that gap finds no panel yet:
+        retry briefly (off the loop thread) until it does or the agent thread has moved on."""
+        callback = self.approval_withdraw_callback
+        if callback is None:
+            return
+        with self._approval_guard:
+            if self._open_approval != prompt_id:
+                return
+            try:
+                if callback():
+                    return
+            except Exception:  # health: allow BLE001 -- a broken teardown must not stop the connection pump
+                logger.debug("approval modal withdraw failed", exc_info=True)
+                return
+        if tries > 1:
+            timer = threading.Timer(_APPROVAL_WITHDRAW_RETRY, self._withdraw_open_approval, (prompt_id, tries - 1))
+            timer.daemon = True
+            timer.start()
 
     def _ask_clarify(self, params):
         return clarify_reply(self.clarify_callback, params)
