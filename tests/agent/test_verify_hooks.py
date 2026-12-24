@@ -51,3 +51,42 @@ class TestCodingVerifyGuidance:
     def test_opt_out_via_config(self):
         off = {"agent": {"verify_guidance": False}}
         assert verify_hooks.coding_verify_guidance(off) is None
+
+
+class TestPreVerifyAlways:
+    """``agent.pre_verify_always`` lets a hook hold a final answer on a turn that edited nothing."""
+
+    @staticmethod
+    def _nudge(monkeypatch, *, edited, always, attempt=0):
+        from types import SimpleNamespace
+
+        from agent import turn_stop_gates
+
+        seen = []
+        monkeypatch.setattr("hermes_cli.lifecycle.has_hook", lambda name: name == "pre_verify")
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config", lambda: {"agent": {"pre_verify_always": always}})
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_pre_verify_continue_message",
+            lambda **kw: seen.append(kw["changed_paths"]) or "keep going")
+        agent = SimpleNamespace(
+            _turn_file_mutation_paths=set(edited), _resolved_is_coding=False,
+            session_id="s", platform="cli", model="m")
+        return turn_stop_gates._pre_verify_nudge(agent, "answer", attempt), seen
+
+    def test_off_by_default(self):
+        assert verify_hooks.pre_verify_always({}) is False
+        assert verify_hooks.pre_verify_always({"agent": {"pre_verify_always": "true"}}) is True
+
+    def test_no_edits_stays_quiet_by_default(self, monkeypatch):
+        assert self._nudge(monkeypatch, edited=[], always=False) == (None, [])
+
+    def test_no_edits_fires_when_enabled(self, monkeypatch):
+        assert self._nudge(monkeypatch, edited=[], always=True) == ("keep going", [[]])
+
+    def test_edits_fire_either_way(self, monkeypatch):
+        assert self._nudge(monkeypatch, edited=["a.py"], always=False) == ("keep going", [["a.py"]])
+
+    def test_still_bounded(self, monkeypatch):
+        limit = verify_hooks.DEFAULT_MAX_VERIFY_NUDGES
+        assert self._nudge(monkeypatch, edited=[], always=True, attempt=limit) == (None, [])
